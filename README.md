@@ -19,16 +19,17 @@ Turn your **ESP-Mosaico** (ESP32-S31, 480×480 AMOLED touchscreen, Wi-Fi 6, ES83
 - **Natural Spoken Voice Output:** Streams replies through **Meta Muse Realtime Voice 1.0** (`wss://api.meta.ai/v1/voice/realtime`, 24 kHz 16-bit PCM) into a 1.5 MB PSRAM buffer and plays them smoothly with loudness normalization through the onboard ES8311 speaker.
 - **Multilingual (English & Hebrew):** Transcribes, reasons, and speaks back in the language you speak, including English and Hebrew.
 - **Minimalist Controls + Settings Overlay:** Only two buttons on the home screen — **Talk to Muse / Stop** and **Settings** (live speaker volume `Vol -` / `Vol +`, configurable **Screen Timeout** `30s / 1m / 2m / 5m / Off`, `Clear Chat`, and model info).
-- **Screen Saver / Battery Saver:** Automatically powers off the CO5300 OLED (`Display OFF + Sleep IN`) and pauses UI rendering after the configured inactivity timeout (default **1 minute**, configurable in **Settings** and persisted in NVS), with Wi-Fi modem sleep enabled (`WIFI_PS_MIN_MODEM`). Press the top **AI button** to wake the screen instantly.
+- **Live Battery Percentage:** Reads the onboard **BQ27220** fuel gauge and displays the live battery percentage right next to the status pill (showing `+` when charging, e.g. `86%+`).
+- **Screen Saver / Battery Saver:** Automatically powers off the CO5300 OLED (`DISPOFF + SLPIN`, preserving GRAM) and pauses UI rendering after the configured inactivity timeout (default **1 minute**, configurable in **Settings** and persisted in NVS), with Wi-Fi modem sleep enabled (`WIFI_PS_MIN_MODEM`). Press the top **AI button** to wake the screen instantly (`SLPOUT + DISPON`).
 - **Portable PC Simulator:** Runs the same C UI controller and GSP scene natively on macOS/Linux/Windows via `mosaico.py project sim`.
 
 ## Architecture
 
 ```text
-main/                         Minimal composition root (Iris boot probe, Recovery, NVS, wiring)
+main/                         Composition root (Iris boot probe, Recovery, NVS, AI/BOOT wake, BQ27220 battery)
 components/
-├── app_config/               Reads Vibe Mode shared NVS (Wi-Fi + Muse config) & app-local key
-├── app_display/              BSP AMOLED display and touch initialization
+├── app_config/               Reads Vibe Mode shared NVS (Wi-Fi + Muse config) & app-local key/timeout
+├── app_display/              BSP CO5300 AMOLED display, touch, and DISPOFF/SLPIN battery-saver wake
 ├── app_wifi/                 ESP32-S31 Wi-Fi STA manager (WIFI_STORAGE_RAM, bounded retries)
 ├── app_muse_audio/           ES8311 24 kHz stereo I2S mic (VAD WAV) + speaker (normalized PCM)
 ├── app_muse_client/          Dedicated FreeRTOS worker for Meta Model API:
