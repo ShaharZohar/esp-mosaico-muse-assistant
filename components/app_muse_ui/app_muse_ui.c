@@ -62,6 +62,9 @@ struct app_muse_ui {
     atomic_bool status_dirty;
     char pending_status[MUSE_UI_STATUS_CAP];
 
+    atomic_bool battery_dirty;
+    char pending_battery[16];
+
     atomic_bool state_dirty;
     app_muse_ui_state_t pending_state;
     char pending_hint[MUSE_UI_HINT_CAP];
@@ -187,6 +190,12 @@ static void on_ui_tick(esp_gsp_handle_t ui, void *ctx)
         snprintf(s->base_status, sizeof(s->base_status), "%s", s->pending_status);
         if (s->state == APP_MUSE_UI_IDLE && !s->sleeping) {
             remember_error(s, gsp_muse_status_text_set_text(s->ui, s->base_status));
+        }
+    }
+
+    if (atomic_exchange(&s->battery_dirty, false)) {
+        if (!s->sleeping) {
+            remember_error(s, gsp_muse_battery_text_set_text(s->ui, s->pending_battery));
         }
     }
 
@@ -350,6 +359,7 @@ esp_gsp_err_t app_muse_ui_create(esp_gsp_handle_t ui,
                  ? s->backend.initial_status
                  : "Ready");
     atomic_init(&s->status_dirty, false);
+    atomic_init(&s->battery_dirty, false);
     atomic_init(&s->state_dirty, false);
     atomic_init(&s->wake_requested, false);
 
@@ -392,6 +402,24 @@ esp_gsp_err_t app_muse_ui_post_status(app_muse_ui_handle_t handle, const char *s
     }
     snprintf(handle->pending_status, sizeof(handle->pending_status), "%s", status);
     atomic_store(&handle->status_dirty, true);
+    return ESP_GSP_OK;
+}
+
+esp_gsp_err_t app_muse_ui_post_battery(app_muse_ui_handle_t handle, int percent, bool charging)
+{
+    if (!handle) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    if (percent < 0) {
+        snprintf(handle->pending_battery, sizeof(handle->pending_battery), "--%%");
+    } else {
+        if (percent > 100) {
+            percent = 100;
+        }
+        snprintf(handle->pending_battery, sizeof(handle->pending_battery),
+                 charging ? "%d%%+" : "%d%%", percent);
+    }
+    atomic_store(&handle->battery_dirty, true);
     return ESP_GSP_OK;
 }
 

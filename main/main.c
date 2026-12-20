@@ -163,6 +163,20 @@ static void wake_display_and_ui(void)
     }
 }
 
+static void poll_and_post_battery(bool battery_ready)
+{
+    if (!battery_ready || !application.controller) {
+        return;
+    }
+    bsp_battery_status_t bat = {0};
+    if (bsp_battery_read(&bat) == ESP_OK) {
+        const bool charging = (bat.current_ma > 0);
+        app_muse_ui_post_battery(application.controller, (int)bat.state_of_charge, charging);
+        ESP_LOGD(TAG, "Battery: %u%% (%d mV, %d mA)", (unsigned)bat.state_of_charge,
+                 (int)bat.voltage_mv, (int)bat.current_ma);
+    }
+}
+
 static void power_task(void *arg)
 {
     (void)arg;
@@ -170,6 +184,14 @@ static void power_task(void *arg)
     int prev_ai = idle_level;
     int prev_boot = idle_level;
     power_event_t ev = PWR_EVT_WAKE;
+
+    const bool battery_ready = (bsp_battery_init() == ESP_OK);
+    if (battery_ready) {
+        poll_and_post_battery(true);
+    } else {
+        ESP_LOGW(TAG, "BQ27220 battery gauge unavailable");
+    }
+    unsigned bat_poll_ticks = 0;
 
     while (true) {
         if (xQueueReceive(application.power_queue, &ev, pdMS_TO_TICKS(30)) == pdTRUE) {
@@ -179,6 +201,8 @@ static void power_task(void *arg)
                 app_display_sleep();
             } else if (ev == PWR_EVT_WAKE) {
                 wake_display_and_ui();
+                poll_and_post_battery(battery_ready);
+                bat_poll_ticks = 0;
             }
         }
 
@@ -188,13 +212,24 @@ static void power_task(void *arg)
         if (prev_ai == idle_level && cur_ai == BSP_BUTTON_ACTIVE_LEVEL) {
             ESP_LOGI(TAG, "AI button pressed (GPIO %d) -> wake", (int)BSP_BUTTON_AI_GPIO);
             wake_display_and_ui();
+            poll_and_post_battery(battery_ready);
+            bat_poll_ticks = 0;
         } else if (prev_boot == idle_level && cur_boot == BSP_BUTTON_ACTIVE_LEVEL) {
             ESP_LOGI(TAG, "BOOT button pressed (GPIO %d) -> wake", (int)BSP_BUTTON_BOOT_GPIO);
             wake_display_and_ui();
+            poll_and_post_battery(battery_ready);
+            bat_poll_ticks = 0;
         }
 
         prev_ai = cur_ai;
         prev_boot = cur_boot;
+
+        if (battery_ready && !app_display_is_sleeping()) {
+            if (++bat_poll_ticks >= 500U) { /* ~15 seconds @ 30 ms poll */
+                bat_poll_ticks = 0;
+                poll_and_post_battery(true);
+            }
+        }
     }
 }
 
@@ -214,7 +249,7 @@ static void init_ai_button_and_power(void)
 
     application.power_queue = xQueueCreate(4, sizeof(power_event_t));
     if (application.power_queue) {
-        xTaskCreate(power_task, "muse_power", 3072, NULL, 4, NULL);
+        xTaskCreate(power_task, "muse_power", 4096, NULL, 4, NULL);
         ESP_LOGI(TAG, "Button wake polling enabled (AI=GPIO%d, BOOT=GPIO%d)",
                  (int)BSP_BUTTON_AI_GPIO, (int)BSP_BUTTON_BOOT_GPIO);
     }

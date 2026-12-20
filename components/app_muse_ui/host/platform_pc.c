@@ -84,7 +84,11 @@ esp_gsp_err_t gsp_bridge_app_init(esp_gsp_handle_t ui)
         .initial_status = "Ready",
         .model_label = "muse-spark-1.3",
     };
-    return app_muse_ui_create(ui, &cfg, &sim_backend.controller);
+    const esp_gsp_err_t err = app_muse_ui_create(ui, &cfg, &sim_backend.controller);
+    if (err == ESP_GSP_OK) {
+        app_muse_ui_post_battery(sim_backend.controller, 86, false);
+    }
+    return err;
 }
 
 void gsp_bridge_app_deinit(esp_gsp_handle_t ui)

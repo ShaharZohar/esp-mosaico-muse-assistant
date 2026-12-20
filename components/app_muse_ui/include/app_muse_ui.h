@@ -49,6 +49,9 @@ esp_gsp_err_t app_muse_ui_create(esp_gsp_handle_t ui,
 /** Queue a status pill update (safe from any task). */
 esp_gsp_err_t app_muse_ui_post_status(app_muse_ui_handle_t handle, const char *status);
 
+/** Queue a battery percentage pill update (percent 0-100, or <0 for unknown; safe from any task). */
+esp_gsp_err_t app_muse_ui_post_battery(app_muse_ui_handle_t handle, int percent, bool charging);
+
 /** Queue an animated bot face state transition (safe from any task). */
 esp_gsp_err_t app_muse_ui_post_state(app_muse_ui_handle_t handle,
                                      app_muse_ui_state_t state,
