@@ -2,6 +2,16 @@
 
 Turn your **ESP-Mosaico** (ESP32-S31, 480×480 AMOLED touchscreen, Wi-Fi 6, ES8311 MEMS microphone & speaker) into a pocket voice AI companion powered by **Meta Muse** via the **Meta Model API** (`https://api.meta.ai/v1`).
 
+## Screenshots
+
+| Ready (Idle) | Listening (VAD + Stop) | Thinking |
+| :---: | :---: | :---: |
+| ![Idle](docs/images/idle.png) | ![Listening](docs/images/listening.png) | ![Thinking](docs/images/thinking.png) |
+
+| Speaking | Settings |
+| :---: | :---: |
+| ![Speaking](docs/images/speaking.png) | ![Settings](docs/images/settings.png) |
+
 ## Features
 
 - **Animated Muse Bot Face:** Minimalist, 480×480 R60-safe dark AMOLED interface with expressive animated states (**Idle** with periodic blinking, **Listening** with sound-wave bars, **Thinking** with glancing eyes and spark dots, **Speaking** with animated talking mouth, and **Notice/Error**).
