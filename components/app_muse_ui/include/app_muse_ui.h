@@ -25,9 +25,11 @@ typedef struct {
     void (*on_stop_voice)(void *user_ctx);
     void (*on_clear)(void *user_ctx);
     void (*on_volume_change)(int volume, void *user_ctx);
+    void (*on_timeout_change)(uint32_t timeout_sec, void *user_ctx);
     void (*on_sleep_enter)(void *user_ctx);
     void *user_ctx;
     int initial_volume;
+    uint32_t initial_timeout_sec;
     const char *initial_status;
     const char *model_label;
 } app_muse_ui_backend_t;

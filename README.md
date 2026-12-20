@@ -18,8 +18,8 @@ Turn your **ESP-Mosaico** (ESP32-S31, 480×480 AMOLED touchscreen, Wi-Fi 6, ES83
 - **Smart Voice Recording (VAD + Manual Stop):** Tap **Talk to Muse** to start speaking. Adaptive Voice Activity Detection (VAD) calibrates room noise and automatically stops ~1.8 seconds after you finish speaking (up to 12 s max), or tap the red **Stop** button to finish immediately.
 - **Natural Spoken Voice Output:** Streams replies through **Meta Muse Realtime Voice 1.0** (`wss://api.meta.ai/v1/voice/realtime`, 24 kHz 16-bit PCM) into a 1.5 MB PSRAM buffer and plays them smoothly with loudness normalization through the onboard ES8311 speaker.
 - **Multilingual (English & Hebrew):** Transcribes, reasons, and speaks back in the language you speak, including English and Hebrew.
-- **Minimalist Controls + Settings Overlay:** Only two buttons on the home screen — **Talk to Muse / Stop** and **Settings** (live speaker volume `Vol -` / `Vol +`, `Clear Chat`, and model info).
-- **Screen Saver / Battery Saver:** Automatically powers off the CO5300 OLED (`Display OFF + Sleep IN`) and pauses UI rendering after **1 minute of inactivity**, with Wi-Fi modem sleep enabled (`WIFI_PS_MIN_MODEM`). Press the top **AI button** to wake the screen instantly.
+- **Minimalist Controls + Settings Overlay:** Only two buttons on the home screen — **Talk to Muse / Stop** and **Settings** (live speaker volume `Vol -` / `Vol +`, configurable **Screen Timeout** `30s / 1m / 2m / 5m / Off`, `Clear Chat`, and model info).
+- **Screen Saver / Battery Saver:** Automatically powers off the CO5300 OLED (`Display OFF + Sleep IN`) and pauses UI rendering after the configured inactivity timeout (default **1 minute**, configurable in **Settings** and persisted in NVS), with Wi-Fi modem sleep enabled (`WIFI_PS_MIN_MODEM`). Press the top **AI button** to wake the screen instantly.
 - **Portable PC Simulator:** Runs the same C UI controller and GSP scene natively on macOS/Linux/Windows via `mosaico.py project sim`.
 
 ## Architecture
@@ -103,7 +103,7 @@ Never hardcode credentials or API keys in source files.
 2. Tap **Talk to Muse** and speak in English or Hebrew.
 3. Pause for ~1.8 seconds when finished (auto-stop), or tap the red **Stop** button immediately.
 4. Watch the Muse bot face transition through **Thinking** → **Speaking** as Muse replies aloud through the onboard speaker.
-5. Tap the **Settings** button (bottom-right) to adjust **Speaker Volume** (`Vol -` / `Vol +`) or **Clear Chat** history.
+5. Tap the **Settings** button (bottom-right) to adjust **Speaker Volume** (`Vol -` / `Vol +`), change the **Screen Timeout** (`30s / 1m / 2m / 5m / Off`), or **Clear Chat** history.
 
 ## License
 

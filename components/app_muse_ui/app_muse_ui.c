@@ -9,8 +9,6 @@
 #include "bundle_gsp.h"
 
 #define MUSE_UI_TICK_MS       160
-#define MUSE_UI_IDLE_SLEEP_MS 60000 /* 1 minute inactivity -> screen off */
-#define MUSE_UI_IDLE_TICKS    (MUSE_UI_IDLE_SLEEP_MS / MUSE_UI_TICK_MS)
 #define MUSE_UI_STATUS_CAP    32
 #define MUSE_UI_HINT_CAP      128
 
@@ -51,6 +49,7 @@ struct app_muse_ui {
     app_muse_ui_state_t state;
     uint32_t turns;
     int volume;
+    uint32_t timeout_sec;
     bool settings_open;
     bool sleeping;
     unsigned active_face;
@@ -94,6 +93,32 @@ static void update_volume_label(struct app_muse_ui *s)
     char buf[36];
     snprintf(buf, sizeof(buf), "Speaker Volume: %d%%", s->volume);
     remember_error(s, gsp_muse_volume_text_set_text(s->ui, buf));
+}
+
+static void update_timeout_label(struct app_muse_ui *s)
+{
+    char buf[36];
+    if (s->timeout_sec == 0) {
+        snprintf(buf, sizeof(buf), "Screen Timeout: Off");
+    } else if (s->timeout_sec < 60) {
+        snprintf(buf, sizeof(buf), "Screen Timeout: %us", (unsigned)s->timeout_sec);
+    } else if (s->timeout_sec % 60 == 0) {
+        snprintf(buf, sizeof(buf), "Screen Timeout: %um", (unsigned)(s->timeout_sec / 60));
+    } else {
+        snprintf(buf, sizeof(buf), "Screen Timeout: %us", (unsigned)s->timeout_sec);
+    }
+    remember_error(s, gsp_muse_timeout_text_set_text(s->ui, buf));
+}
+
+static uint32_t next_timeout_sec(uint32_t current)
+{
+    switch (current) {
+    case 30:  return 60;
+    case 60:  return 120;
+    case 120: return 300;
+    case 300: return 0;
+    default:  return 30;
+    }
 }
 
 static void apply_state(struct app_muse_ui *s, app_muse_ui_state_t next, const char *hint)
@@ -150,9 +175,11 @@ static void on_ui_tick(esp_gsp_handle_t ui, void *ctx)
         s->idle_ticks = 0;
         if (s->sleeping) {
             s->sleeping = false;
-            /* Force a clean visual refresh after the OLED powers back on. */
+            /* Force a guaranteed dirty redraw after the CO5300 OLED powers back on. */
+            remember_error(s, face_setters[s->active_face](s->ui, false));
             remember_error(s, face_setters[s->active_face](s->ui, true));
             remember_error(s, gsp_muse_status_text_set_text(s->ui, s->base_status));
+            remember_error(s, gsp_muse_hint_text_set_text(s->ui, "Tap Talk to Muse"));
         }
     }
 
@@ -180,8 +207,9 @@ static void on_ui_tick(esp_gsp_handle_t ui, void *ctx)
         return;
     }
 
-    if (s->state == APP_MUSE_UI_IDLE || s->state == APP_MUSE_UI_ERROR) {
-        if (++s->idle_ticks >= MUSE_UI_IDLE_TICKS) {
+    if (s->timeout_sec > 0 && (s->state == APP_MUSE_UI_IDLE || s->state == APP_MUSE_UI_ERROR)) {
+        const unsigned sleep_ticks = (s->timeout_sec * 1000U) / MUSE_UI_TICK_MS;
+        if (++s->idle_ticks >= sleep_ticks) {
             s->sleeping = true;
             if (s->backend.on_sleep_enter) {
                 s->backend.on_sleep_enter(s->backend.user_ctx);
@@ -233,10 +261,17 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void 
     if (gsp_muse_event_is_open_settings(event)) {
         s->settings_open = true;
         update_volume_label(s);
+        update_timeout_label(s);
         remember_error(s, gsp_muse_settings_panel_set_visible(s->ui, true));
     } else if (gsp_muse_event_is_close_settings(event)) {
         s->settings_open = false;
         remember_error(s, gsp_muse_settings_panel_set_visible(s->ui, false));
+    } else if (gsp_muse_event_is_cycle_timeout(event)) {
+        s->timeout_sec = next_timeout_sec(s->timeout_sec);
+        update_timeout_label(s);
+        if (s->backend.on_timeout_change) {
+            s->backend.on_timeout_change(s->timeout_sec, s->backend.user_ctx);
+        }
     } else if (gsp_muse_event_is_vol_down(event)) {
         if (s->volume > 20) {
             s->volume -= 10;
@@ -309,6 +344,7 @@ esp_gsp_err_t app_muse_ui_create(esp_gsp_handle_t ui,
     s->volume = (s->backend.initial_volume > 0 && s->backend.initial_volume <= 100)
                     ? s->backend.initial_volume
                     : 95;
+    s->timeout_sec = backend ? s->backend.initial_timeout_sec : 60U;
     snprintf(s->base_status, sizeof(s->base_status), "%s",
              (s->backend.initial_status && s->backend.initial_status[0])
                  ? s->backend.initial_status
@@ -329,6 +365,7 @@ esp_gsp_err_t app_muse_ui_create(esp_gsp_handle_t ui,
         remember_error(s, gsp_muse_settings_model_set_text(ui, model_buf));
     }
     update_volume_label(s);
+    update_timeout_label(s);
     apply_state(s, APP_MUSE_UI_IDLE, "Tap Talk to Muse");
 
     s->tick_timer = esp_gsp_timer_create(ui, MUSE_UI_TICK_MS, on_ui_tick, s);

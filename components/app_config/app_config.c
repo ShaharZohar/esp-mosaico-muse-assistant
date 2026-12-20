@@ -97,6 +97,35 @@ esp_err_t app_config_save_muse_key(const char *api_key)
     return err;
 }
 
+uint32_t app_config_load_timeout_sec(void)
+{
+    nvs_handle_t nvs = 0;
+    if (nvs_open("muse_app", NVS_READONLY, &nvs) != ESP_OK) {
+        return 60U;
+    }
+    uint32_t val = 60U;
+    if (nvs_get_u32(nvs, "timeout_sec", &val) != ESP_OK) {
+        val = 60U;
+    }
+    nvs_close(nvs);
+    return val;
+}
+
+esp_err_t app_config_save_timeout_sec(uint32_t timeout_sec)
+{
+    nvs_handle_t nvs = 0;
+    esp_err_t err = nvs_open("muse_app", NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u32(nvs, "timeout_sec", timeout_sec);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    return err;
+}
+
 esp_err_t app_config_load_muse(app_config_muse_t *out)
 {
     if (!out) {

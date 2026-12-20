@@ -76,8 +76,11 @@ esp_gsp_err_t gsp_bridge_app_init(esp_gsp_handle_t ui)
         .on_stop_voice = sim_stop_voice,
         .on_clear = sim_clear,
         .on_volume_change = NULL,
+        .on_timeout_change = NULL,
+        .on_sleep_enter = NULL,
         .user_ctx = NULL,
         .initial_volume = 95,
+        .initial_timeout_sec = 60,
         .initial_status = "Ready",
         .model_label = "muse-spark-1.3",
     };

@@ -35,6 +35,10 @@ esp_err_t app_config_load_muse(app_config_muse_t *out);
  * Vibe Mode's sysmeta partition. Returns ESP_OK on success. */
 esp_err_t app_config_save_muse_key(const char *api_key);
 
+/* Load/save screen saver timeout in seconds (0 = Off; default 60) in app-local NVS. */
+uint32_t app_config_load_timeout_sec(void);
+esp_err_t app_config_save_timeout_sec(uint32_t timeout_sec);
+
 #ifdef __cplusplus
 }
 #endif

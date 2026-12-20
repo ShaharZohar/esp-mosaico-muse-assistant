@@ -8,7 +8,8 @@
 #include "app_muse_client.h"
 #include "app_muse_ui.h"
 #include "app_wifi.h"
-#include "bsp/button.h"
+#include "bsp/esp_mosaico.h"
+#include "driver/gpio.h"
 #include "esp_iris.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -37,7 +38,6 @@ static struct {
     app_muse_client_handle_t client;
     app_muse_ui_handle_t controller;
     QueueHandle_t power_queue;
-    button_handle_t buttons[BSP_BUTTON_NUM];
     char model_buf[65];
 } application;
 
@@ -133,6 +133,17 @@ static void ui_volume_change(int volume, void *user_ctx)
     app_muse_client_set_volume(application.client, volume);
 }
 
+static void ui_timeout_change(uint32_t timeout_sec, void *user_ctx)
+{
+    (void)user_ctx;
+    const esp_err_t err = app_config_save_timeout_sec(timeout_sec);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Screen timeout updated to %us", (unsigned)timeout_sec);
+    } else {
+        ESP_LOGW(TAG, "Failed to save screen timeout (%s)", esp_err_to_name(err));
+    }
+}
+
 static void ui_sleep_enter(void *user_ctx)
 {
     (void)user_ctx;
@@ -142,55 +153,70 @@ static void ui_sleep_enter(void *user_ctx)
     }
 }
 
-static void ai_button_press_cb(void *button_handle, void *user_data)
+static void wake_display_and_ui(void)
 {
-    (void)button_handle;
-    (void)user_data;
-    if (application.power_queue) {
-        const power_event_t ev = PWR_EVT_WAKE;
-        xQueueSend(application.power_queue, &ev, 0);
+    if (app_display_is_sleeping()) {
+        app_display_wake();
+    }
+    if (application.controller) {
+        app_muse_ui_wake(application.controller);
     }
 }
 
 static void power_task(void *arg)
 {
     (void)arg;
+    const int idle_level = (BSP_BUTTON_ACTIVE_LEVEL == 0) ? 1 : 0;
+    int prev_ai = idle_level;
+    int prev_boot = idle_level;
     power_event_t ev = PWR_EVT_WAKE;
+
     while (true) {
-        if (xQueueReceive(application.power_queue, &ev, portMAX_DELAY) != pdTRUE) {
-            continue;
-        }
-        if (ev == PWR_EVT_SLEEP) {
-            /* Allow any in-flight GSP SPI/DMA frame to finish before turning CO5300 off. */
-            vTaskDelay(pdMS_TO_TICKS(80));
-            app_display_sleep();
-        } else if (ev == PWR_EVT_WAKE) {
-            if (app_display_is_sleeping()) {
-                app_display_wake();
-            }
-            if (application.controller) {
-                app_muse_ui_wake(application.controller);
+        if (xQueueReceive(application.power_queue, &ev, pdMS_TO_TICKS(30)) == pdTRUE) {
+            if (ev == PWR_EVT_SLEEP) {
+                /* Allow any in-flight GSP SPI/DMA frame to finish before turning CO5300 off. */
+                vTaskDelay(pdMS_TO_TICKS(80));
+                app_display_sleep();
+            } else if (ev == PWR_EVT_WAKE) {
+                wake_display_and_ui();
             }
         }
+
+        const int cur_ai = gpio_get_level(BSP_BUTTON_AI_GPIO);
+        const int cur_boot = gpio_get_level(BSP_BUTTON_BOOT_GPIO);
+
+        if (prev_ai == idle_level && cur_ai == BSP_BUTTON_ACTIVE_LEVEL) {
+            ESP_LOGI(TAG, "AI button pressed (GPIO %d) -> wake", (int)BSP_BUTTON_AI_GPIO);
+            wake_display_and_ui();
+        } else if (prev_boot == idle_level && cur_boot == BSP_BUTTON_ACTIVE_LEVEL) {
+            ESP_LOGI(TAG, "BOOT button pressed (GPIO %d) -> wake", (int)BSP_BUTTON_BOOT_GPIO);
+            wake_display_and_ui();
+        }
+
+        prev_ai = cur_ai;
+        prev_boot = cur_boot;
     }
 }
 
 static void init_ai_button_and_power(void)
 {
+    const gpio_config_t btn_cfg = {
+        .pin_bit_mask = (1ULL << BSP_BUTTON_AI_GPIO) | (1ULL << BSP_BUTTON_BOOT_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    const esp_err_t gpio_err = gpio_config(&btn_cfg);
+    if (gpio_err != ESP_OK) {
+        ESP_LOGW(TAG, "Button GPIO config failed (%s)", esp_err_to_name(gpio_err));
+    }
+
     application.power_queue = xQueueCreate(4, sizeof(power_event_t));
     if (application.power_queue) {
         xTaskCreate(power_task, "muse_power", 3072, NULL, 4, NULL);
-    }
-
-    int btn_cnt = 0;
-    const esp_err_t err = bsp_iot_button_create(application.buttons, &btn_cnt, BSP_BUTTON_NUM);
-    if (err == ESP_OK && btn_cnt > BSP_BUTTON_AI && application.buttons[BSP_BUTTON_AI]) {
-        iot_button_register_cb(application.buttons[BSP_BUTTON_AI], BUTTON_PRESS_DOWN,
-                               NULL, ai_button_press_cb, NULL);
-        ESP_LOGI(TAG, "AI button wake and 1-minute screen saver enabled");
-    } else {
-        ESP_LOGW(TAG, "AI button unavailable (%s); screen wake via button disabled",
-                 esp_err_to_name(err));
+        ESP_LOGI(TAG, "Button wake polling enabled (AI=GPIO%d, BOOT=GPIO%d)",
+                 (int)BSP_BUTTON_AI_GPIO, (int)BSP_BUTTON_BOOT_GPIO);
     }
 }
 
@@ -321,9 +347,11 @@ void app_main(void)
         .on_stop_voice = ui_stop_voice,
         .on_clear = ui_clear,
         .on_volume_change = ui_volume_change,
+        .on_timeout_change = ui_timeout_change,
         .on_sleep_enter = ui_sleep_enter,
         .user_ctx = NULL,
         .initial_volume = app_muse_client_get_volume(application.client),
+        .initial_timeout_sec = app_config_load_timeout_sec(),
         .initial_status = initial_status,
         .model_label = application.model_buf,
     };
