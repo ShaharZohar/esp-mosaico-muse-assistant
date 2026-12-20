@@ -25,6 +25,7 @@ typedef struct {
     void (*on_stop_voice)(void *user_ctx);
     void (*on_clear)(void *user_ctx);
     void (*on_volume_change)(int volume, void *user_ctx);
+    void (*on_sleep_enter)(void *user_ctx);
     void *user_ctx;
     int initial_volume;
     const char *initial_status;
@@ -50,6 +51,9 @@ esp_gsp_err_t app_muse_ui_post_status(app_muse_ui_handle_t handle, const char *s
 esp_gsp_err_t app_muse_ui_post_state(app_muse_ui_handle_t handle,
                                      app_muse_ui_state_t state,
                                      const char *hint);
+
+/** Wake the UI from battery-saver sleep and reset the 1-minute idle timer (safe from any task). */
+esp_gsp_err_t app_muse_ui_wake(app_muse_ui_handle_t handle);
 
 /** Copy diagnostics snapshot on the UI loop or after dispatch stops. */
 esp_gsp_err_t app_muse_ui_read(app_muse_ui_handle_t handle,

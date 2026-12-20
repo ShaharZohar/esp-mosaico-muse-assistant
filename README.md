@@ -19,6 +19,7 @@ Turn your **ESP-Mosaico** (ESP32-S31, 480×480 AMOLED touchscreen, Wi-Fi 6, ES83
 - **Natural Spoken Voice Output:** Streams replies through **Meta Muse Realtime Voice 1.0** (`wss://api.meta.ai/v1/voice/realtime`, 24 kHz 16-bit PCM) into a 1.5 MB PSRAM buffer and plays them smoothly with loudness normalization through the onboard ES8311 speaker.
 - **Multilingual (English & Hebrew):** Transcribes, reasons, and speaks back in the language you speak, including English and Hebrew.
 - **Minimalist Controls + Settings Overlay:** Only two buttons on the home screen — **Talk to Muse / Stop** and **Settings** (live speaker volume `Vol -` / `Vol +`, `Clear Chat`, and model info).
+- **Screen Saver / Battery Saver:** Automatically powers off the CO5300 OLED (`Display OFF + Sleep IN`) and pauses UI rendering after **1 minute of inactivity**, with Wi-Fi modem sleep enabled (`WIFI_PS_MIN_MODEM`). Press the top **AI button** to wake the screen instantly.
 - **Portable PC Simulator:** Runs the same C UI controller and GSP scene natively on macOS/Linux/Windows via `mosaico.py project sim`.
 
 ## Architecture

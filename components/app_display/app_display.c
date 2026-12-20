@@ -2,12 +2,15 @@
 
 #include "app_display.h"
 
+#include <stdatomic.h>
+
 #include "bsp/esp_mosaico.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "gsp_board";
+static atomic_bool s_display_sleeping = false;
 
 static esp_err_t board_display_init(esp_display_present_target_config_t *out_target)
 {
@@ -79,6 +82,39 @@ esp_err_t app_display_init(esp_gsp_esp_lcd_config_t *out_config)
     };
     ESP_RETURN_ON_ERROR(board_display_init(&config.display), TAG, "display initialization");
     ESP_RETURN_ON_ERROR(board_touch_init(&config.touch), TAG, "touch initialization");
+    atomic_store(&s_display_sleeping, false);
     *out_config = config;
     return ESP_OK;
+}
+
+esp_err_t app_display_sleep(void)
+{
+    if (atomic_load(&s_display_sleeping)) {
+        return ESP_OK;
+    }
+    const esp_err_t err = bsp_display_off();
+    if (err == ESP_OK) {
+        atomic_store(&s_display_sleeping, true);
+        ESP_LOGI(TAG, "Display entered battery-saver sleep");
+    }
+    return err;
+}
+
+esp_err_t app_display_wake(void)
+{
+    if (!atomic_load(&s_display_sleeping)) {
+        return ESP_OK;
+    }
+    const esp_err_t err = bsp_display_on();
+    if (err == ESP_OK) {
+        bsp_display_brightness_set(80);
+        atomic_store(&s_display_sleeping, false);
+        ESP_LOGI(TAG, "Display woke from battery-saver sleep");
+    }
+    return err;
+}
+
+bool app_display_is_sleeping(void)
+{
+    return atomic_load(&s_display_sleeping);
 }

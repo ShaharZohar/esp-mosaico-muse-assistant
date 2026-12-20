@@ -8,9 +8,11 @@
 
 #include "bundle_gsp.h"
 
-#define MUSE_UI_TICK_MS    160
-#define MUSE_UI_STATUS_CAP 32
-#define MUSE_UI_HINT_CAP   128
+#define MUSE_UI_TICK_MS       160
+#define MUSE_UI_IDLE_SLEEP_MS 60000 /* 1 minute inactivity -> screen off */
+#define MUSE_UI_IDLE_TICKS    (MUSE_UI_IDLE_SLEEP_MS / MUSE_UI_TICK_MS)
+#define MUSE_UI_STATUS_CAP    32
+#define MUSE_UI_HINT_CAP      128
 
 enum {
     FACE_IDLE_0 = 0,
@@ -50,8 +52,10 @@ struct app_muse_ui {
     uint32_t turns;
     int volume;
     bool settings_open;
+    bool sleeping;
     unsigned active_face;
     unsigned anim_tick;
+    unsigned idle_ticks;
     esp_gsp_err_t last_error;
 
     char base_status[MUSE_UI_STATUS_CAP];
@@ -62,6 +66,8 @@ struct app_muse_ui {
     atomic_bool state_dirty;
     app_muse_ui_state_t pending_state;
     char pending_hint[MUSE_UI_HINT_CAP];
+
+    atomic_bool wake_requested;
 };
 
 static void remember_error(struct app_muse_ui *s, esp_gsp_err_t err)
@@ -140,20 +146,50 @@ static void on_ui_tick(esp_gsp_handle_t ui, void *ctx)
     (void)ui;
     struct app_muse_ui *s = (struct app_muse_ui *)ctx;
 
+    if (atomic_exchange(&s->wake_requested, false)) {
+        s->idle_ticks = 0;
+        if (s->sleeping) {
+            s->sleeping = false;
+            /* Force a clean visual refresh after the OLED powers back on. */
+            remember_error(s, face_setters[s->active_face](s->ui, true));
+            remember_error(s, gsp_muse_status_text_set_text(s->ui, s->base_status));
+        }
+    }
+
     if (atomic_exchange(&s->status_dirty, false)) {
         snprintf(s->base_status, sizeof(s->base_status), "%s", s->pending_status);
-        if (s->state == APP_MUSE_UI_IDLE) {
+        if (s->state == APP_MUSE_UI_IDLE && !s->sleeping) {
             remember_error(s, gsp_muse_status_text_set_text(s->ui, s->base_status));
         }
     }
 
     if (atomic_exchange(&s->state_dirty, false)) {
-        apply_state(s, s->pending_state, s->pending_hint);
+        s->idle_ticks = 0;
+        if (!s->sleeping) {
+            apply_state(s, s->pending_state, s->pending_hint);
+        }
+        return;
+    }
+
+    if (s->sleeping) {
+        /* Do not submit any GSP frames while OLED is in battery-saver sleep. */
         return;
     }
 
     if (s->settings_open) {
         return;
+    }
+
+    if (s->state == APP_MUSE_UI_IDLE || s->state == APP_MUSE_UI_ERROR) {
+        if (++s->idle_ticks >= MUSE_UI_IDLE_TICKS) {
+            s->sleeping = true;
+            if (s->backend.on_sleep_enter) {
+                s->backend.on_sleep_enter(s->backend.user_ctx);
+            }
+            return;
+        }
+    } else {
+        s->idle_ticks = 0;
     }
 
     s->anim_tick++;
@@ -187,6 +223,12 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void 
 {
     (void)ui;
     struct app_muse_ui *s = (struct app_muse_ui *)ctx;
+
+    if (s->sleeping) {
+        /* Ignore stray touches while screen is off; wake via the top AI button. */
+        return;
+    }
+    s->idle_ticks = 0;
 
     if (gsp_muse_event_is_open_settings(event)) {
         s->settings_open = true;
@@ -273,6 +315,7 @@ esp_gsp_err_t app_muse_ui_create(esp_gsp_handle_t ui,
                  : "Ready");
     atomic_init(&s->status_dirty, false);
     atomic_init(&s->state_dirty, false);
+    atomic_init(&s->wake_requested, false);
 
     /* Ensure only FACE_IDLE_0 is visible initially. */
     for (unsigned i = 0; i < FACE_COUNT; ++i) {
@@ -329,6 +372,15 @@ esp_gsp_err_t app_muse_ui_post_state(app_muse_ui_handle_t handle,
         handle->pending_hint[0] = '\0';
     }
     atomic_store(&handle->state_dirty, true);
+    return ESP_GSP_OK;
+}
+
+esp_gsp_err_t app_muse_ui_wake(app_muse_ui_handle_t handle)
+{
+    if (!handle) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    atomic_store(&handle->wake_requested, true);
     return ESP_GSP_OK;
 }
 

@@ -8,8 +8,12 @@
 #include "app_muse_client.h"
 #include "app_muse_ui.h"
 #include "app_wifi.h"
+#include "bsp/button.h"
 #include "esp_iris.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 #include "iris_ota_support.h"
 #include "iris_screen_mirror.h"
 #include "mbedtls/platform_util.h"
@@ -21,12 +25,19 @@ static const char *TAG = "muse_assistant";
 #define MUSE_RPC_SERVICE_ID   0x5001
 #define MUSE_RPC_SET_KEY_ID   1
 
+typedef enum {
+    PWR_EVT_SLEEP = 1,
+    PWR_EVT_WAKE = 2,
+} power_event_t;
+
 /* Composition root retains owned handles, never component internals. */
 static struct {
     esp_gsp_handle_t ui;
     app_wifi_handle_t wifi;
     app_muse_client_handle_t client;
     app_muse_ui_handle_t controller;
+    QueueHandle_t power_queue;
+    button_handle_t buttons[BSP_BUTTON_NUM];
     char model_buf[65];
 } application;
 
@@ -120,6 +131,67 @@ static void ui_volume_change(int volume, void *user_ctx)
 {
     (void)user_ctx;
     app_muse_client_set_volume(application.client, volume);
+}
+
+static void ui_sleep_enter(void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.power_queue) {
+        const power_event_t ev = PWR_EVT_SLEEP;
+        xQueueSend(application.power_queue, &ev, 0);
+    }
+}
+
+static void ai_button_press_cb(void *button_handle, void *user_data)
+{
+    (void)button_handle;
+    (void)user_data;
+    if (application.power_queue) {
+        const power_event_t ev = PWR_EVT_WAKE;
+        xQueueSend(application.power_queue, &ev, 0);
+    }
+}
+
+static void power_task(void *arg)
+{
+    (void)arg;
+    power_event_t ev = PWR_EVT_WAKE;
+    while (true) {
+        if (xQueueReceive(application.power_queue, &ev, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (ev == PWR_EVT_SLEEP) {
+            /* Allow any in-flight GSP SPI/DMA frame to finish before turning CO5300 off. */
+            vTaskDelay(pdMS_TO_TICKS(80));
+            app_display_sleep();
+        } else if (ev == PWR_EVT_WAKE) {
+            if (app_display_is_sleeping()) {
+                app_display_wake();
+            }
+            if (application.controller) {
+                app_muse_ui_wake(application.controller);
+            }
+        }
+    }
+}
+
+static void init_ai_button_and_power(void)
+{
+    application.power_queue = xQueueCreate(4, sizeof(power_event_t));
+    if (application.power_queue) {
+        xTaskCreate(power_task, "muse_power", 3072, NULL, 4, NULL);
+    }
+
+    int btn_cnt = 0;
+    const esp_err_t err = bsp_iot_button_create(application.buttons, &btn_cnt, BSP_BUTTON_NUM);
+    if (err == ESP_OK && btn_cnt > BSP_BUTTON_AI && application.buttons[BSP_BUTTON_AI]) {
+        iot_button_register_cb(application.buttons[BSP_BUTTON_AI], BUTTON_PRESS_DOWN,
+                               NULL, ai_button_press_cb, NULL);
+        ESP_LOGI(TAG, "AI button wake and 1-minute screen saver enabled");
+    } else {
+        ESP_LOGW(TAG, "AI button unavailable (%s); screen wake via button disabled",
+                 esp_err_to_name(err));
+    }
 }
 
 static esp_err_t rpc_set_api_key(const esp_iris_rpc_request_t *request,
@@ -249,12 +321,14 @@ void app_main(void)
         .on_stop_voice = ui_stop_voice,
         .on_clear = ui_clear,
         .on_volume_change = ui_volume_change,
+        .on_sleep_enter = ui_sleep_enter,
         .user_ctx = NULL,
         .initial_volume = app_muse_client_get_volume(application.client),
         .initial_status = initial_status,
         .model_label = application.model_buf,
     };
     ESP_ERROR_CHECK(app_muse_ui_create(application.ui, &ui_backend, &application.controller));
+    init_ai_button_and_power();
     ESP_ERROR_CHECK_WITHOUT_ABORT(
         esp_iris_rpc_register(MUSE_RPC_SERVICE_ID, MUSE_RPC_SET_KEY_ID, rpc_set_api_key, NULL));
     ESP_LOGI(TAG, "ESP-Mosaico Meta Muse Bot ready");

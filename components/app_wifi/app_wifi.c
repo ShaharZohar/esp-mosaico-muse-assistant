@@ -129,6 +129,10 @@ esp_err_t app_wifi_start(const app_wifi_config_t *config, app_wifi_handle_t *out
         if (err == ESP_OK) {
             err = esp_wifi_start();
         }
+        if (err == ESP_OK) {
+            /* Enable modem sleep for battery savings while keeping low-latency connectivity. */
+            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        }
     }
     if (wifi_cfg) {
         mbedtls_platform_zeroize(wifi_cfg, sizeof(*wifi_cfg));
