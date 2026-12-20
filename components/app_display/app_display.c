@@ -6,10 +6,20 @@
 
 #include "bsp/esp_mosaico.h"
 #include "esp_check.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "sdkconfig.h"
 
+#define CO5300_QSPI_CMD(cmd) ((0x02 << 24) | (((cmd) & 0xFF) << 8))
+#define CO5300_CMD_SLPIN     0x10
+#define CO5300_CMD_SLPOUT    0x11
+
 static const char *TAG = "gsp_board";
+static esp_lcd_panel_handle_t s_panel = NULL;
+static esp_lcd_panel_io_handle_t s_panel_io = NULL;
 static atomic_bool s_display_sleeping = false;
 
 static esp_err_t board_display_init(esp_display_present_target_config_t *out_target)
@@ -23,6 +33,8 @@ static esp_err_t board_display_init(esp_display_present_target_config_t *out_tar
                         "initialize CO5300");
     ESP_RETURN_ON_FALSE(panel != NULL && bsp_display_get_panel_io() != NULL,
                         ESP_ERR_INVALID_STATE, TAG, "panel/io missing");
+    s_panel = panel;
+    s_panel_io = bsp_display_get_panel_io();
 
     *out_target = (esp_display_present_target_config_t) {
         .hw = {
@@ -92,10 +104,21 @@ esp_err_t app_display_sleep(void)
     if (atomic_load(&s_display_sleeping)) {
         return ESP_OK;
     }
-    const esp_err_t err = bsp_display_off();
+    ESP_RETURN_ON_FALSE(s_panel != NULL && s_panel_io != NULL,
+                        ESP_ERR_INVALID_STATE, TAG, "display not initialized");
+
+    /* Use Display Off + Sleep In (without Deep Standby/DSTBON) so the CO5300
+     * powers down the AMOLED emitters while preserving GRAM and panel config.
+     * Avoids the BSP handoff-init reset path that omits SLPOUT on wake. */
+    (void)bsp_display_brightness_set(0);
+    esp_err_t err = esp_lcd_panel_disp_on_off(s_panel, false);
     if (err == ESP_OK) {
+        err = esp_lcd_panel_io_tx_param(s_panel_io, CO5300_QSPI_CMD(CO5300_CMD_SLPIN), NULL, 0);
+    }
+    if (err == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(120));
         atomic_store(&s_display_sleeping, true);
-        ESP_LOGI(TAG, "Display entered battery-saver sleep");
+        ESP_LOGI(TAG, "Display entered battery-saver sleep (DISPOFF + SLPIN)");
     }
     return err;
 }
@@ -105,11 +128,19 @@ esp_err_t app_display_wake(void)
     if (!atomic_load(&s_display_sleeping)) {
         return ESP_OK;
     }
-    const esp_err_t err = bsp_display_on();
+    ESP_RETURN_ON_FALSE(s_panel != NULL && s_panel_io != NULL,
+                        ESP_ERR_INVALID_STATE, TAG, "display not initialized");
+
+    esp_err_t err = esp_lcd_panel_io_tx_param(s_panel_io, CO5300_QSPI_CMD(CO5300_CMD_SLPOUT),
+                                              NULL, 0);
     if (err == ESP_OK) {
-        bsp_display_brightness_set(80);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        err = esp_lcd_panel_disp_on_off(s_panel, true);
+    }
+    if (err == ESP_OK) {
+        (void)bsp_display_brightness_set(80);
         atomic_store(&s_display_sleeping, false);
-        ESP_LOGI(TAG, "Display woke from battery-saver sleep");
+        ESP_LOGI(TAG, "Display woke from battery-saver sleep (SLPOUT + DISPON)");
     }
     return err;
 }
