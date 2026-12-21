@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "app_camera.h"
 #include "app_config.h"
 #include "app_display.h"
 #include "app_muse_client.h"
@@ -37,6 +38,7 @@ static struct {
     app_wifi_handle_t wifi;
     app_muse_client_handle_t client;
     app_muse_ui_handle_t controller;
+    app_camera_handle_t camera;
     QueueHandle_t power_queue;
     char model_buf[65];
 } application;
@@ -144,9 +146,148 @@ static void ui_timeout_change(uint32_t timeout_sec, void *user_ctx)
     }
 }
 
+static void on_muse_image_cleared(void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.controller) {
+        app_muse_ui_post_photo_attached(application.controller, false);
+    }
+}
+
+static bool cam_on_preview_frame(const void *rgb565_pixels, size_t stride_bytes,
+                                 app_camera_frame_release_cb_t on_release,
+                                 void *release_ctx, void *user_ctx)
+{
+    (void)user_ctx;
+    if (!application.controller) {
+        return false;
+    }
+    return app_muse_ui_push_camera_frame(application.controller, rgb565_pixels, stride_bytes,
+                                         on_release, release_ctx) == ESP_GSP_OK;
+}
+
+static void cam_on_hw_state(bool connected, void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.controller) {
+        app_muse_ui_post_camera_hw(application.controller, connected);
+    }
+}
+
+static void cam_on_status(const char *msg, void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.controller) {
+        app_muse_ui_post_camera_status(application.controller, msg);
+    }
+}
+
+static void cam_on_captured(bool ok, const uint8_t *jpeg_data, size_t jpeg_len,
+                            const char *err_msg, void *user_ctx)
+{
+    (void)jpeg_data;
+    (void)jpeg_len;
+    (void)user_ctx;
+    if (application.controller) {
+        app_muse_ui_post_camera_captured(application.controller, ok, err_msg);
+    }
+}
+
+static void cam_on_canvas_stop(void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.controller) {
+        app_muse_ui_stop_camera_canvas(application.controller);
+    }
+}
+
+static void ui_camera_open(void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.camera) {
+        (void)app_camera_open(application.camera);
+    }
+}
+
+static void ui_camera_close(void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.camera) {
+        (void)app_camera_close(application.camera);
+    }
+}
+
+static void ui_camera_capture(void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.camera) {
+        (void)app_camera_capture(application.camera);
+    }
+}
+
+static void ui_camera_retake(void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.camera) {
+        (void)app_camera_resume(application.camera);
+    }
+}
+
+static void ui_camera_use_photo(void *user_ctx)
+{
+    (void)user_ctx;
+    const uint8_t *jpeg_data = NULL;
+    size_t jpeg_len = 0;
+    if (application.camera && application.client &&
+        app_camera_get_last_jpeg(application.camera, &jpeg_data, &jpeg_len)) {
+        const esp_err_t err = app_muse_client_attach_image(application.client, jpeg_data, jpeg_len);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Attach photo failed (%s)", esp_err_to_name(err));
+            app_muse_ui_post_photo_attached(application.controller, false);
+        }
+    }
+}
+
+static void ui_photo_detach(void *user_ctx)
+{
+    (void)user_ctx;
+    if (application.client) {
+        (void)app_muse_client_clear_image(application.client);
+    }
+}
+
+static void ui_camera_cfg_change(const app_muse_ui_camera_cfg_t *cfg, void *user_ctx)
+{
+    (void)user_ctx;
+    if (!cfg) {
+        return;
+    }
+    const app_config_camera_t persisted = {
+        .enabled = cfg->enabled,
+        .flash = cfg->flash,
+        .flip = cfg->flip,
+        .quality = cfg->quality,
+        .keep_photo = cfg->keep_photo,
+    };
+    const esp_err_t err = app_config_save_camera(&persisted);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to save camera config (%s)", esp_err_to_name(err));
+    }
+    if (application.camera) {
+        app_camera_update_settings(application.camera, cfg->enabled, cfg->flash,
+                                   cfg->flip, cfg->quality);
+    }
+    if (application.client) {
+        app_muse_client_set_keep_photo(application.client, cfg->keep_photo);
+    }
+}
+
 static void ui_sleep_enter(void *user_ctx)
 {
     (void)user_ctx;
+    if (application.camera) {
+        (void)app_camera_close(application.camera);
+    }
     if (application.power_queue) {
         const power_event_t ev = PWR_EVT_SLEEP;
         xQueueSend(application.power_queue, &ev, 0);
@@ -321,6 +462,9 @@ void app_main(void)
         free(wifi_cfg);
     }
 
+    app_config_camera_t cam_cfg = {0};
+    app_config_load_camera(&cam_cfg);
+
     app_config_muse_t *muse_cfg = calloc(1, sizeof(*muse_cfg));
     bool has_muse_key = false;
     if (muse_cfg) {
@@ -347,7 +491,10 @@ void app_main(void)
             .response_ctx = NULL,
             .on_phase = on_muse_phase,
             .phase_ctx = NULL,
+            .on_image_cleared = on_muse_image_cleared,
+            .image_cleared_ctx = NULL,
             .enable_voice = true,
+            .keep_photo = cam_cfg.keep_photo,
         };
         ESP_ERROR_CHECK(app_muse_client_create(&client_cfg, &application.client));
 
@@ -377,6 +524,24 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&gsp_cfg, &display, &application.ui));
     ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
 
+    const app_camera_config_t camera_init = {
+        .on_preview_frame = cam_on_preview_frame,
+        .on_hw_state = cam_on_hw_state,
+        .on_status = cam_on_status,
+        .on_captured = cam_on_captured,
+        .on_canvas_stop = cam_on_canvas_stop,
+        .user_ctx = NULL,
+        .enabled = cam_cfg.enabled,
+        .flash = cam_cfg.flash,
+        .flip = cam_cfg.flip,
+        .quality = cam_cfg.quality,
+    };
+    const esp_err_t cam_err = app_camera_create(&camera_init, &application.camera);
+    if (cam_err != ESP_OK) {
+        ESP_LOGW(TAG, "Camera service unavailable (%s); continuing without camera",
+                 esp_err_to_name(cam_err));
+    }
+
     const app_muse_ui_backend_t ui_backend = {
         .on_start_voice = ui_start_voice,
         .on_stop_voice = ui_stop_voice,
@@ -384,9 +549,24 @@ void app_main(void)
         .on_volume_change = ui_volume_change,
         .on_timeout_change = ui_timeout_change,
         .on_sleep_enter = ui_sleep_enter,
+        .on_camera_open = ui_camera_open,
+        .on_camera_close = ui_camera_close,
+        .on_camera_capture = ui_camera_capture,
+        .on_camera_retake = ui_camera_retake,
+        .on_camera_use_photo = ui_camera_use_photo,
+        .on_photo_detach = ui_photo_detach,
+        .on_camera_cfg_change = ui_camera_cfg_change,
         .user_ctx = NULL,
         .initial_volume = app_muse_client_get_volume(application.client),
         .initial_timeout_sec = app_config_load_timeout_sec(),
+        .initial_camera = {
+            .enabled = cam_cfg.enabled,
+            .flash = cam_cfg.flash,
+            .flip = cam_cfg.flip,
+            .quality = cam_cfg.quality,
+            .keep_photo = cam_cfg.keep_photo,
+        },
+        .initial_camera_hw_ready = false,
         .initial_status = initial_status,
         .model_label = application.model_buf,
     };

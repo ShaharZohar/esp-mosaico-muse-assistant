@@ -126,6 +126,83 @@ esp_err_t app_config_save_timeout_sec(uint32_t timeout_sec)
     return err;
 }
 
+static uint8_t normalize_cam_quality(uint8_t q)
+{
+    if (q <= 60U) {
+        return APP_CONFIG_CAM_QUALITY_LOW;
+    }
+    if (q >= 82U) {
+        return APP_CONFIG_CAM_QUALITY_HIGH;
+    }
+    return APP_CONFIG_CAM_QUALITY_MED;
+}
+
+void app_config_load_camera(app_config_camera_t *out)
+{
+    if (!out) {
+        return;
+    }
+    out->enabled = true;
+    out->flash = false;
+    out->flip = false;
+    out->quality = APP_CONFIG_CAM_QUALITY_MED;
+    out->keep_photo = true;
+
+    nvs_handle_t nvs = 0;
+    if (nvs_open("muse_app", NVS_READONLY, &nvs) != ESP_OK) {
+        return;
+    }
+    uint8_t val = 0;
+    if (nvs_get_u8(nvs, "cam_en", &val) == ESP_OK) {
+        out->enabled = (val != 0);
+    }
+    if (nvs_get_u8(nvs, "cam_flash", &val) == ESP_OK) {
+        out->flash = (val != 0);
+    }
+    if (nvs_get_u8(nvs, "cam_flip", &val) == ESP_OK) {
+        out->flip = (val != 0);
+    }
+    if (nvs_get_u8(nvs, "cam_qual", &val) == ESP_OK) {
+        out->quality = normalize_cam_quality(val);
+    }
+    if (nvs_get_u8(nvs, "cam_keep", &val) == ESP_OK) {
+        out->keep_photo = (val != 0);
+    }
+    nvs_close(nvs);
+}
+
+esp_err_t app_config_save_camera(const app_config_camera_t *cfg)
+{
+    if (!cfg) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t nvs = 0;
+    esp_err_t err = nvs_open("muse_app", NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, "cam_en", cfg->enabled ? 1U : 0U);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, "cam_flash", cfg->flash ? 1U : 0U);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, "cam_flip", cfg->flip ? 1U : 0U);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, "cam_qual", normalize_cam_quality(cfg->quality));
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, "cam_keep", cfg->keep_photo ? 1U : 0U);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    return err;
+}
+
 esp_err_t app_config_load_muse(app_config_muse_t *out)
 {
     if (!out) {

@@ -25,12 +25,13 @@ static const char *TAG = "app_muse_client";
 #define MUSE_WORKER_STACK_BYTES   8192
 #define MUSE_WORKER_PRIO          5
 #define MUSE_QUEUE_LEN            4
-#define MUSE_HTTP_TIMEOUT_MS      20000
+#define MUSE_HTTP_TIMEOUT_MS      30000
 #define MUSE_VOICE_TTS_TIMEOUT_MS 18000
 #define MUSE_RESP_BUF_BYTES       (16 * 1024)
 #define MUSE_WS_RX_BUF_BYTES      (128 * 1024)
 #define MUSE_PCM_DEC_BUF_BYTES    (96 * 1024)
 #define MUSE_PCM_PLAY_BUF_BYTES   (1536 * 1024) /* 1.5 MB PSRAM ~= 32s of 24 kHz mono PCM */
+#define MUSE_IMAGE_URI_CAP        (360 * 1024)  /* data:image/jpeg;base64,... for up to 256 KB JPEG */
 #define MUSE_MAX_PROMPT_LEN       256
 #define MUSE_MAX_REPLY_LEN        512
 #define MUSE_HISTORY_TURNS        4
@@ -40,9 +41,10 @@ static const char *TAG = "app_muse_client";
 #define MUSE_MULTIPART_BOUNDARY   "----EspMosaicoMuseBoundary7a3f"
 
 static const char *MUSE_SYSTEM_PROMPT =
-    "You are Muse by Meta on an ESP-Mosaico pocket assistant. Always reply in the "
-    "exact same language the user used (including English or Hebrew). Answer clearly "
-    "and warmly in 1 to 2 short sentences without markdown.";
+    "You are Muse by Meta on an ESP-Mosaico pocket assistant with an optional camera. "
+    "Always reply in the exact same language the user used (including English or Hebrew). "
+    "When an image is attached, describe or answer questions about it accurately. "
+    "Answer clearly and warmly in 1 to 2 short sentences without markdown.";
 
 typedef enum {
     MUSE_JOB_TEXT = 0,
@@ -96,11 +98,18 @@ struct app_muse_client {
     void *response_ctx;
     app_muse_phase_cb_t on_phase;
     void *phase_ctx;
+    void (*on_image_cleared)(void *user_ctx);
+    void *image_cleared_ctx;
 
     app_muse_audio_handle_t audio;
     atomic_bool stop_recording;
+    atomic_bool keep_photo;
     QueueHandle_t queue;
     TaskHandle_t task;
+
+    SemaphoreHandle_t image_lock;
+    char *image_data_uri;
+    bool has_image;
 
     char *http_buf;
     char *ws_rx_buf;
@@ -162,8 +171,12 @@ static void push_history(struct app_muse_client *ctx, const char *user, const ch
     snprintf(slot->assistant, sizeof(slot->assistant), "%s", assistant);
 }
 
-static char *build_chat_payload(const struct app_muse_client *ctx, const char *prompt)
+static char *build_chat_payload(struct app_muse_client *ctx, const char *prompt,
+                                bool *out_included_image)
 {
+    if (out_included_image) {
+        *out_included_image = false;
+    }
     cJSON *root = cJSON_CreateObject();
     cJSON *messages = cJSON_CreateArray();
     if (!root || !messages) {
@@ -196,7 +209,41 @@ static char *build_chat_payload(const struct app_muse_client *ctx, const char *p
 
     cJSON *cur = cJSON_CreateObject();
     cJSON_AddStringToObject(cur, "role", "user");
-    cJSON_AddStringToObject(cur, "content", prompt);
+
+    bool attached = false;
+    if (ctx->image_lock && xSemaphoreTake(ctx->image_lock, pdMS_TO_TICKS(500)) == pdTRUE) {
+        if (ctx->has_image && ctx->image_data_uri && ctx->image_data_uri[0]) {
+            cJSON *parts = cJSON_CreateArray();
+            cJSON *text_part = cJSON_CreateObject();
+            cJSON *img_part = cJSON_CreateObject();
+            cJSON *img_url = cJSON_CreateObject();
+            if (parts && text_part && img_part && img_url) {
+                cJSON_AddStringToObject(text_part, "type", "text");
+                cJSON_AddStringToObject(text_part, "text", prompt);
+                cJSON_AddItemToArray(parts, text_part);
+
+                cJSON_AddStringToObject(img_url, "url", ctx->image_data_uri);
+                cJSON_AddStringToObject(img_part, "type", "image_url");
+                cJSON_AddItemToObject(img_part, "image_url", img_url);
+                cJSON_AddItemToArray(parts, img_part);
+
+                cJSON_AddItemToObject(cur, "content", parts);
+                attached = true;
+            } else {
+                cJSON_Delete(parts);
+                cJSON_Delete(text_part);
+                cJSON_Delete(img_part);
+                cJSON_Delete(img_url);
+            }
+        }
+        xSemaphoreGive(ctx->image_lock);
+    }
+    if (!attached) {
+        cJSON_AddStringToObject(cur, "content", prompt);
+    }
+    if (out_included_image) {
+        *out_included_image = attached;
+    }
     cJSON_AddItemToArray(messages, cur);
 
     char *body = cJSON_PrintUnformatted(root);
@@ -470,11 +517,15 @@ static void run_chat_request(struct app_muse_client *ctx, const char *prompt)
         return;
     }
 
-    char *payload = build_chat_payload(ctx, prompt);
+    bool included_image = false;
+    char *payload = build_chat_payload(ctx, prompt, &included_image);
     if (!payload) {
         emit_response(ctx, APP_MUSE_RESULT_PARSE_ERR, 0, prompt,
                       "Out of memory building Muse request.");
         return;
+    }
+    if (included_image) {
+        ESP_LOGI(TAG, "Sending multimodal chat request (%u bytes JSON)", (unsigned)strlen(payload));
     }
 
     snprintf(ctx->url_buf, sizeof(ctx->url_buf), "%s/chat/completions", ctx->base_url);
@@ -535,6 +586,12 @@ static void run_chat_request(struct app_muse_client *ctx, const char *prompt)
     }
 
     push_history(ctx, prompt, ctx->reply_scratch);
+    if (included_image && !atomic_load(&ctx->keep_photo)) {
+        (void)app_muse_client_clear_image(ctx);
+        if (ctx->on_image_cleared) {
+            ctx->on_image_cleared(ctx->image_cleared_ctx);
+        }
+    }
     emit_response(ctx, APP_MUSE_RESULT_OK, status, prompt, ctx->reply_scratch);
 
     /* Speak the reply aloud through the ES8311 speaker via Muse Realtime Voice 1.0. */
@@ -681,6 +738,7 @@ static void muse_worker_task(void *arg)
         }
         if (job->type == MUSE_JOB_CLEAR) {
             ctx->history_count = 0;
+            (void)app_muse_client_clear_image(ctx);
             continue;
         }
         if (job->type == MUSE_JOB_TEXT) {
@@ -716,7 +774,14 @@ esp_err_t app_muse_client_create(const app_muse_client_config_t *config,
     ctx->ws_rx_buf = heap_caps_malloc(MUSE_WS_RX_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ctx->pcm_dec_buf = heap_caps_malloc(MUSE_PCM_DEC_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ctx->pcm_play_buf = heap_caps_malloc(MUSE_PCM_PLAY_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!ctx->http_buf || !ctx->ws_rx_buf || !ctx->pcm_dec_buf || !ctx->pcm_play_buf) {
+    ctx->image_data_uri = heap_caps_malloc(MUSE_IMAGE_URI_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    ctx->image_lock = xSemaphoreCreateMutex();
+    if (!ctx->http_buf || !ctx->ws_rx_buf || !ctx->pcm_dec_buf || !ctx->pcm_play_buf ||
+        !ctx->image_data_uri || !ctx->image_lock) {
+        if (ctx->image_lock) {
+            vSemaphoreDelete(ctx->image_lock);
+        }
+        heap_caps_free(ctx->image_data_uri);
         heap_caps_free(ctx->http_buf);
         heap_caps_free(ctx->ws_rx_buf);
         heap_caps_free(ctx->pcm_dec_buf);
@@ -724,6 +789,7 @@ esp_err_t app_muse_client_create(const app_muse_client_config_t *config,
         free(ctx);
         return ESP_ERR_NO_MEM;
     }
+    ctx->image_data_uri[0] = '\0';
 
     if (config->api_key && config->api_key[0]) {
         snprintf(ctx->api_key, sizeof(ctx->api_key), "%s", config->api_key);
@@ -740,7 +806,10 @@ esp_err_t app_muse_client_create(const app_muse_client_config_t *config,
     ctx->response_ctx = config->response_ctx;
     ctx->on_phase = config->on_phase;
     ctx->phase_ctx = config->phase_ctx;
+    ctx->on_image_cleared = config->on_image_cleared;
+    ctx->image_cleared_ctx = config->image_cleared_ctx;
     atomic_init(&ctx->stop_recording, false);
+    atomic_init(&ctx->keep_photo, config->keep_photo);
 
     if (config->enable_voice) {
         if (app_muse_audio_create(&ctx->audio) != ESP_OK) {
@@ -846,6 +915,79 @@ esp_err_t app_muse_client_clear(app_muse_client_handle_t handle)
     return (sent == pdTRUE) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
+esp_err_t app_muse_client_attach_image(app_muse_client_handle_t handle,
+                                       const uint8_t *jpeg_data, size_t jpeg_len)
+{
+    if (!handle || !jpeg_data || jpeg_len == 0 || !handle->image_data_uri || !handle->image_lock) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    static const char prefix[] = "data:image/jpeg;base64,";
+    const size_t prefix_len = sizeof(prefix) - 1U;
+    const size_t b64_cap = MUSE_IMAGE_URI_CAP - prefix_len;
+    const size_t needed = ((jpeg_len + 2U) / 3U) * 4U + 1U;
+    if (needed > b64_cap) {
+        ESP_LOGE(TAG, "JPEG too large for base64 buffer (%u bytes)", (unsigned)jpeg_len);
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (xSemaphoreTake(handle->image_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    memcpy(handle->image_data_uri, prefix, prefix_len);
+    size_t out_len = 0;
+    const int rc = mbedtls_base64_encode(
+        (unsigned char *)(handle->image_data_uri + prefix_len), b64_cap, &out_len,
+        jpeg_data, jpeg_len);
+    if (rc != 0) {
+        handle->has_image = false;
+        handle->image_data_uri[0] = '\0';
+        xSemaphoreGive(handle->image_lock);
+        return ESP_FAIL;
+    }
+    handle->image_data_uri[prefix_len + out_len] = '\0';
+    handle->has_image = true;
+    xSemaphoreGive(handle->image_lock);
+    ESP_LOGI(TAG, "Attached JPEG photo to Muse session (%u bytes -> %u b64 chars)",
+             (unsigned)jpeg_len, (unsigned)out_len);
+    return ESP_OK;
+}
+
+esp_err_t app_muse_client_clear_image(app_muse_client_handle_t handle)
+{
+    if (!handle || !handle->image_lock) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (xSemaphoreTake(handle->image_lock, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    handle->has_image = false;
+    if (handle->image_data_uri) {
+        handle->image_data_uri[0] = '\0';
+    }
+    xSemaphoreGive(handle->image_lock);
+    return ESP_OK;
+}
+
+bool app_muse_client_has_image(app_muse_client_handle_t handle)
+{
+    if (!handle || !handle->image_lock) {
+        return false;
+    }
+    bool attached = false;
+    if (xSemaphoreTake(handle->image_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        attached = handle->has_image;
+        xSemaphoreGive(handle->image_lock);
+    }
+    return attached;
+}
+
+void app_muse_client_set_keep_photo(app_muse_client_handle_t handle, bool keep_photo)
+{
+    if (handle) {
+        atomic_store(&handle->keep_photo, keep_photo);
+    }
+}
+
 bool app_muse_client_has_key(app_muse_client_handle_t handle)
 {
     return handle && handle->api_key[0] != '\0';
@@ -889,7 +1031,11 @@ esp_err_t app_muse_client_destroy(app_muse_client_handle_t *handle)
     if (ctx->queue) {
         vQueueDelete(ctx->queue);
     }
+    if (ctx->image_lock) {
+        vSemaphoreDelete(ctx->image_lock);
+    }
     app_muse_audio_destroy(&ctx->audio);
+    heap_caps_free(ctx->image_data_uri);
     heap_caps_free(ctx->http_buf);
     heap_caps_free(ctx->ws_rx_buf);
     heap_caps_free(ctx->pcm_dec_buf);

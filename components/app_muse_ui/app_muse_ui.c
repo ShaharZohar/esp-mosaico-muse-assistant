@@ -6,11 +6,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define GSP_BUNDLE_ENABLE_RAW_IDS
 #include "bundle_gsp.h"
 
 #define MUSE_UI_TICK_MS       160
 #define MUSE_UI_STATUS_CAP    32
 #define MUSE_UI_HINT_CAP      128
+#define MUSE_UI_CAM_MSG_CAP   64
+
+#define COLOR_TAB_ACTIVE      0x0082FBu
+#define COLOR_TAB_INACTIVE    0x1E293Bu
 
 enum {
     FACE_IDLE_0 = 0,
@@ -50,7 +55,14 @@ struct app_muse_ui {
     uint32_t turns;
     int volume;
     uint32_t timeout_sec;
+    app_muse_ui_camera_cfg_t cam_cfg;
+    bool cam_hw_ready;
     bool settings_open;
+    bool settings_camera_tab;
+    bool camera_open;
+    bool camera_review;
+    bool camera_capturing;
+    bool photo_attached;
     bool sleeping;
     unsigned active_face;
     unsigned anim_tick;
@@ -68,6 +80,19 @@ struct app_muse_ui {
     atomic_bool state_dirty;
     app_muse_ui_state_t pending_state;
     char pending_hint[MUSE_UI_HINT_CAP];
+
+    atomic_bool cam_hw_dirty;
+    bool pending_cam_hw;
+
+    atomic_bool cam_msg_dirty;
+    char pending_cam_msg[MUSE_UI_CAM_MSG_CAP];
+
+    atomic_bool cam_captured_dirty;
+    bool pending_cam_captured_ok;
+    char pending_cam_captured_err[MUSE_UI_CAM_MSG_CAP];
+
+    atomic_bool photo_attached_dirty;
+    bool pending_photo_attached;
 
     atomic_bool wake_requested;
 };
@@ -113,6 +138,103 @@ static void update_timeout_label(struct app_muse_ui *s)
     remember_error(s, gsp_muse_timeout_text_set_text(s->ui, buf));
 }
 
+static const char *quality_label(uint8_t q)
+{
+    if (q <= 60U) {
+        return "Low";
+    }
+    if (q >= 82U) {
+        return "High";
+    }
+    return "Med";
+}
+
+static uint8_t next_quality(uint8_t q)
+{
+    if (q <= 60U) {
+        return 75U;
+    }
+    if (q >= 82U) {
+        return 55U;
+    }
+    return 88U;
+}
+
+static void update_camera_labels(struct app_muse_ui *s)
+{
+    const char *hw_str = !s->cam_cfg.enabled
+                             ? "Camera: Disabled"
+                             : (s->cam_hw_ready ? "Camera: Connected (Left Slot)"
+                                                : "Camera: Not Detected");
+    remember_error(s, gsp_muse_cam_hw_status_set_text(s->ui, hw_str));
+    remember_error(s, gsp_muse_cam_set_enable_text_set_text(
+                          s->ui, s->cam_cfg.enabled ? "Camera: On" : "Camera: Off"));
+    remember_error(s, gsp_muse_cam_set_flash_text_set_text(
+                          s->ui, s->cam_cfg.flash ? "Flash: On" : "Flash: Off"));
+    remember_error(s, gsp_muse_cam_set_flip_text_set_text(
+                          s->ui, s->cam_cfg.flip ? "View: Front" : "View: Rear"));
+
+    char qbuf[28];
+    snprintf(qbuf, sizeof(qbuf), "Quality: %s", quality_label(s->cam_cfg.quality));
+    remember_error(s, gsp_muse_cam_set_quality_text_set_text(s->ui, qbuf));
+
+    remember_error(s, gsp_muse_cam_set_keep_text_set_text(
+                          s->ui, s->cam_cfg.keep_photo ? "Photo Session: Keep in Chat"
+                                                       : "Photo Session: Single Turn"));
+
+    /* Sync viewfinder top bar labels as well. */
+    remember_error(s, gsp_muse_cam_mode_text_set_text(
+                          s->ui, s->cam_cfg.flip ? "Front" : "Rear"));
+    remember_error(s, gsp_muse_cam_flash_text_set_text(
+                          s->ui, s->cam_cfg.flash ? "Flash: On" : "Flash: Off"));
+}
+
+static void set_settings_tab(struct app_muse_ui *s, bool camera_tab)
+{
+    s->settings_camera_tab = camera_tab;
+    remember_error(s, gsp_muse_settings_general_page_set_visible(s->ui, !camera_tab));
+    remember_error(s, gsp_muse_settings_camera_page_set_visible(s->ui, camera_tab));
+    remember_error(s, esp_gsp_component_set_color_rgb888(
+                          s->ui, GSP_MUSE_OBJ_KEY_TAB_GENERAL_BTN,
+                          camera_tab ? COLOR_TAB_INACTIVE : COLOR_TAB_ACTIVE));
+    remember_error(s, esp_gsp_component_set_color_rgb888(
+                          s->ui, GSP_MUSE_OBJ_KEY_TAB_CAMERA_BTN,
+                          camera_tab ? COLOR_TAB_ACTIVE : COLOR_TAB_INACTIVE));
+    if (camera_tab) {
+        update_camera_labels(s);
+    }
+}
+
+static void notify_camera_cfg(struct app_muse_ui *s)
+{
+    update_camera_labels(s);
+    if (s->backend.on_camera_cfg_change) {
+        s->backend.on_camera_cfg_change(&s->cam_cfg, s->backend.user_ctx);
+    }
+}
+
+static void set_camera_review_mode(struct app_muse_ui *s, bool review)
+{
+    s->camera_review = review;
+    s->camera_capturing = false;
+    remember_error(s, gsp_muse_cam_live_bar_set_visible(s->ui, !review));
+    remember_error(s, gsp_muse_cam_review_bar_set_visible(s->ui, review));
+}
+
+static void close_camera_overlay(struct app_muse_ui *s)
+{
+    if (!s->camera_open) {
+        return;
+    }
+    s->camera_open = false;
+    s->camera_review = false;
+    s->camera_capturing = false;
+    remember_error(s, gsp_muse_cam_panel_set_visible(s->ui, false));
+    if (s->backend.on_camera_close) {
+        s->backend.on_camera_close(s->backend.user_ctx);
+    }
+}
+
 static uint32_t next_timeout_sec(uint32_t current)
 {
     switch (current) {
@@ -138,7 +260,11 @@ static void apply_state(struct app_muse_ui *s, app_muse_ui_state_t next, const c
         show_face(s, FACE_IDLE_0);
         remember_error(s, gsp_muse_status_text_set_text(s->ui, s->base_status));
         remember_error(s, gsp_muse_hint_text_set_text(
-                              s->ui, (hint && hint[0]) ? hint : "Tap Talk to Muse"));
+                              s->ui,
+                              (hint && hint[0])
+                                  ? hint
+                                  : (s->photo_attached ? "Photo attached - tap Talk to Muse"
+                                                       : "Tap Talk to Muse")));
         break;
     case APP_MUSE_UI_LISTENING:
         show_face(s, FACE_LISTEN_0);
@@ -178,11 +304,12 @@ static void on_ui_tick(esp_gsp_handle_t ui, void *ctx)
         s->idle_ticks = 0;
         if (s->sleeping) {
             s->sleeping = false;
-            /* Force a guaranteed dirty redraw after the CO5300 OLED powers back on. */
             remember_error(s, face_setters[s->active_face](s->ui, false));
             remember_error(s, face_setters[s->active_face](s->ui, true));
             remember_error(s, gsp_muse_status_text_set_text(s->ui, s->base_status));
-            remember_error(s, gsp_muse_hint_text_set_text(s->ui, "Tap Talk to Muse"));
+            remember_error(s, gsp_muse_hint_text_set_text(
+                                  s->ui, s->photo_attached ? "Photo attached - tap Talk to Muse"
+                                                           : "Tap Talk to Muse"));
         }
     }
 
@@ -199,6 +326,49 @@ static void on_ui_tick(esp_gsp_handle_t ui, void *ctx)
         }
     }
 
+    if (atomic_exchange(&s->cam_hw_dirty, false)) {
+        s->cam_hw_ready = s->pending_cam_hw;
+        if (!s->sleeping) {
+            update_camera_labels(s);
+        }
+    }
+
+    if (atomic_exchange(&s->cam_msg_dirty, false)) {
+        if (!s->sleeping) {
+            remember_error(s, gsp_muse_cam_status_text_set_text(s->ui, s->pending_cam_msg));
+        }
+    }
+
+    if (atomic_exchange(&s->cam_captured_dirty, false)) {
+        s->idle_ticks = 0;
+        if (s->camera_open) {
+            if (s->pending_cam_captured_ok) {
+                remember_error(s, gsp_muse_cam_status_text_set_text(s->ui, ""));
+                set_camera_review_mode(s, true);
+            } else {
+                s->camera_capturing = false;
+                remember_error(s, gsp_muse_cam_status_text_set_text(
+                                      s->ui, s->pending_cam_captured_err[0]
+                                                 ? s->pending_cam_captured_err
+                                                 : "Capture failed"));
+                set_camera_review_mode(s, false);
+            }
+        }
+    }
+
+    if (atomic_exchange(&s->photo_attached_dirty, false)) {
+        s->photo_attached = s->pending_photo_attached;
+        if (!s->sleeping) {
+            remember_error(s, gsp_muse_photo_badge_set_visible(s->ui, s->photo_attached));
+            if (s->state == APP_MUSE_UI_IDLE && !s->camera_open && !s->settings_open) {
+                remember_error(s, gsp_muse_hint_text_set_text(
+                                      s->ui, s->photo_attached
+                                                 ? "Photo attached - tap Talk to Muse"
+                                                 : "Tap Talk to Muse"));
+            }
+        }
+    }
+
     if (atomic_exchange(&s->state_dirty, false)) {
         s->idle_ticks = 0;
         if (!s->sleeping) {
@@ -208,11 +378,10 @@ static void on_ui_tick(esp_gsp_handle_t ui, void *ctx)
     }
 
     if (s->sleeping) {
-        /* Do not submit any GSP frames while OLED is in battery-saver sleep. */
         return;
     }
 
-    if (s->settings_open) {
+    if (s->settings_open || s->camera_open) {
         return;
     }
 
@@ -232,7 +401,6 @@ static void on_ui_tick(esp_gsp_handle_t ui, void *ctx)
     s->anim_tick++;
     switch (s->state) {
     case APP_MUSE_UI_IDLE: {
-        /* Friendly periodic blink every ~3.5 seconds (22 ticks @ 160ms). */
         const unsigned phase = s->anim_tick % 24U;
         show_face(s, (phase == 22U) ? FACE_IDLE_1 : FACE_IDLE_0);
         break;
@@ -262,19 +430,125 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void 
     struct app_muse_ui *s = (struct app_muse_ui *)ctx;
 
     if (s->sleeping) {
-        /* Ignore stray touches while screen is off; wake via the top AI button. */
         return;
     }
     s->idle_ticks = 0;
 
+    /* Camera viewfinder events */
+    if (gsp_muse_event_is_open_camera(event)) {
+        if (s->settings_open || s->camera_open || s->state == APP_MUSE_UI_LISTENING ||
+            s->state == APP_MUSE_UI_THINKING || s->state == APP_MUSE_UI_SPEAKING) {
+            return;
+        }
+        s->camera_open = true;
+        set_camera_review_mode(s, false);
+        update_camera_labels(s);
+        remember_error(s, gsp_muse_cam_status_text_set_text(
+                              s->ui, s->cam_cfg.enabled ? "Starting camera..."
+                                                        : "Camera disabled in Settings"));
+        remember_error(s, gsp_muse_cam_panel_set_visible(s->ui, true));
+        if (s->cam_cfg.enabled && s->backend.on_camera_open) {
+            s->backend.on_camera_open(s->backend.user_ctx);
+        }
+        return;
+    }
+    if (gsp_muse_event_is_cam_close(event)) {
+        close_camera_overlay(s);
+        return;
+    }
+    if (gsp_muse_event_is_cam_toggle_flash(event)) {
+        s->cam_cfg.flash = !s->cam_cfg.flash;
+        notify_camera_cfg(s);
+        return;
+    }
+    if (gsp_muse_event_is_cam_toggle_flip(event)) {
+        s->cam_cfg.flip = !s->cam_cfg.flip;
+        notify_camera_cfg(s);
+        return;
+    }
+    if (gsp_muse_event_is_cam_capture(event)) {
+        if (!s->camera_open || s->camera_review || s->camera_capturing || !s->cam_cfg.enabled) {
+            return;
+        }
+        s->camera_capturing = true;
+        remember_error(s, gsp_muse_cam_status_text_set_text(s->ui, "Capturing..."));
+        if (s->backend.on_camera_capture) {
+            s->backend.on_camera_capture(s->backend.user_ctx);
+        }
+        return;
+    }
+    if (gsp_muse_event_is_cam_retake(event)) {
+        if (!s->camera_open || !s->camera_review) {
+            return;
+        }
+        set_camera_review_mode(s, false);
+        remember_error(s, gsp_muse_cam_status_text_set_text(s->ui, ""));
+        if (s->backend.on_camera_retake) {
+            s->backend.on_camera_retake(s->backend.user_ctx);
+        }
+        return;
+    }
+    if (gsp_muse_event_is_cam_use_photo(event)) {
+        if (!s->camera_open || !s->camera_review) {
+            return;
+        }
+        s->photo_attached = true;
+        remember_error(s, gsp_muse_photo_badge_set_visible(s->ui, true));
+        if (s->backend.on_camera_use_photo) {
+            s->backend.on_camera_use_photo(s->backend.user_ctx);
+        }
+        close_camera_overlay(s);
+        apply_state(s, APP_MUSE_UI_IDLE, "Photo attached - tap Talk to Muse");
+        return;
+    }
+    if (gsp_muse_event_is_detach_photo(event)) {
+        if (s->settings_open || s->camera_open) {
+            return;
+        }
+        s->photo_attached = false;
+        remember_error(s, gsp_muse_photo_badge_set_visible(s->ui, false));
+        if (s->backend.on_photo_detach) {
+            s->backend.on_photo_detach(s->backend.user_ctx);
+        }
+        if (s->state == APP_MUSE_UI_IDLE) {
+            remember_error(s, gsp_muse_hint_text_set_text(s->ui, "Photo removed"));
+        }
+        return;
+    }
+
+    /* Settings events */
     if (gsp_muse_event_is_open_settings(event)) {
+        if (s->camera_open) {
+            return;
+        }
         s->settings_open = true;
         update_volume_label(s);
         update_timeout_label(s);
+        update_camera_labels(s);
+        set_settings_tab(s, s->settings_camera_tab);
         remember_error(s, gsp_muse_settings_panel_set_visible(s->ui, true));
     } else if (gsp_muse_event_is_close_settings(event)) {
         s->settings_open = false;
         remember_error(s, gsp_muse_settings_panel_set_visible(s->ui, false));
+    } else if (gsp_muse_event_is_settings_tab_general(event)) {
+        set_settings_tab(s, false);
+    } else if (gsp_muse_event_is_settings_tab_camera(event)) {
+        set_settings_tab(s, true);
+    } else if (gsp_muse_event_is_cam_set_enable(event)) {
+        s->cam_cfg.enabled = !s->cam_cfg.enabled;
+        notify_camera_cfg(s);
+    } else if (gsp_muse_event_is_cam_set_flash(event)) {
+        s->cam_cfg.flash = !s->cam_cfg.flash;
+        notify_camera_cfg(s);
+    } else if (gsp_muse_event_is_cam_set_flip(event)) {
+        s->cam_cfg.flip = !s->cam_cfg.flip;
+        notify_camera_cfg(s);
+    } else if (gsp_muse_event_is_cam_set_quality(event)) {
+        s->cam_cfg.quality = next_quality(s->cam_cfg.quality);
+        notify_camera_cfg(s);
+    } else if (gsp_muse_event_is_cam_set_keep(event)) {
+        s->cam_cfg.keep_photo = !s->cam_cfg.keep_photo;
+        notify_camera_cfg(s);
     } else if (gsp_muse_event_is_cycle_timeout(event)) {
         s->timeout_sec = next_timeout_sec(s->timeout_sec);
         update_timeout_label(s);
@@ -304,6 +578,8 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void 
             s->backend.on_volume_change(s->volume, s->backend.user_ctx);
         }
     } else if (gsp_muse_event_is_clear_memory(event)) {
+        s->photo_attached = false;
+        remember_error(s, gsp_muse_photo_badge_set_visible(s->ui, false));
         if (s->backend.on_clear) {
             s->backend.on_clear(s->backend.user_ctx);
         }
@@ -311,7 +587,7 @@ static void on_ui_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void 
         remember_error(s, gsp_muse_settings_panel_set_visible(s->ui, false));
         apply_state(s, APP_MUSE_UI_IDLE, "Memory cleared");
     } else if (gsp_muse_event_is_talk_action(event)) {
-        if (s->settings_open || s->state == APP_MUSE_UI_THINKING ||
+        if (s->settings_open || s->camera_open || s->state == APP_MUSE_UI_THINKING ||
             s->state == APP_MUSE_UI_SPEAKING || s->state == APP_MUSE_UI_LISTENING) {
             return;
         }
@@ -349,6 +625,15 @@ esp_gsp_err_t app_muse_ui_create(esp_gsp_handle_t ui,
     s->ui = ui;
     if (backend) {
         s->backend = *backend;
+        s->cam_cfg = backend->initial_camera;
+        s->cam_hw_ready = backend->initial_camera_hw_ready;
+    } else {
+        s->cam_cfg.enabled = true;
+        s->cam_cfg.quality = 75U;
+        s->cam_cfg.keep_photo = true;
+    }
+    if (s->cam_cfg.quality == 0U) {
+        s->cam_cfg.quality = 75U;
     }
     s->volume = (s->backend.initial_volume > 0 && s->backend.initial_volume <= 100)
                     ? s->backend.initial_volume
@@ -358,17 +643,23 @@ esp_gsp_err_t app_muse_ui_create(esp_gsp_handle_t ui,
              (s->backend.initial_status && s->backend.initial_status[0])
                  ? s->backend.initial_status
                  : "Ready");
+
     atomic_init(&s->status_dirty, false);
     atomic_init(&s->battery_dirty, false);
     atomic_init(&s->state_dirty, false);
+    atomic_init(&s->cam_hw_dirty, false);
+    atomic_init(&s->cam_msg_dirty, false);
+    atomic_init(&s->cam_captured_dirty, false);
+    atomic_init(&s->photo_attached_dirty, false);
     atomic_init(&s->wake_requested, false);
 
-    /* Ensure only FACE_IDLE_0 is visible initially. */
     for (unsigned i = 0; i < FACE_COUNT; ++i) {
         remember_error(s, face_setters[i](ui, i == FACE_IDLE_0));
     }
     s->active_face = FACE_IDLE_0;
     remember_error(s, gsp_muse_settings_panel_set_visible(ui, false));
+    remember_error(s, gsp_muse_cam_panel_set_visible(ui, false));
+    remember_error(s, gsp_muse_photo_badge_set_visible(ui, false));
     if (s->backend.model_label && s->backend.model_label[0]) {
         char model_buf[80];
         snprintf(model_buf, sizeof(model_buf), "Model: %s", s->backend.model_label);
@@ -376,6 +667,8 @@ esp_gsp_err_t app_muse_ui_create(esp_gsp_handle_t ui,
     }
     update_volume_label(s);
     update_timeout_label(s);
+    update_camera_labels(s);
+    set_settings_tab(s, false);
     apply_state(s, APP_MUSE_UI_IDLE, "Tap Talk to Muse");
 
     s->tick_timer = esp_gsp_timer_create(ui, MUSE_UI_TICK_MS, on_ui_tick, s);
@@ -440,6 +733,71 @@ esp_gsp_err_t app_muse_ui_post_state(app_muse_ui_handle_t handle,
     return ESP_GSP_OK;
 }
 
+esp_gsp_err_t app_muse_ui_post_camera_hw(app_muse_ui_handle_t handle, bool connected)
+{
+    if (!handle) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    handle->pending_cam_hw = connected;
+    atomic_store(&handle->cam_hw_dirty, true);
+    return ESP_GSP_OK;
+}
+
+esp_gsp_err_t app_muse_ui_post_camera_status(app_muse_ui_handle_t handle, const char *msg)
+{
+    if (!handle) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    snprintf(handle->pending_cam_msg, sizeof(handle->pending_cam_msg), "%s", msg ? msg : "");
+    atomic_store(&handle->cam_msg_dirty, true);
+    return ESP_GSP_OK;
+}
+
+esp_gsp_err_t app_muse_ui_post_camera_captured(app_muse_ui_handle_t handle,
+                                               bool ok,
+                                               const char *err_msg)
+{
+    if (!handle) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    handle->pending_cam_captured_ok = ok;
+    snprintf(handle->pending_cam_captured_err, sizeof(handle->pending_cam_captured_err),
+             "%s", err_msg ? err_msg : "");
+    atomic_store(&handle->cam_captured_dirty, true);
+    return ESP_GSP_OK;
+}
+
+esp_gsp_err_t app_muse_ui_post_photo_attached(app_muse_ui_handle_t handle, bool attached)
+{
+    if (!handle) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    handle->pending_photo_attached = attached;
+    atomic_store(&handle->photo_attached_dirty, true);
+    return ESP_GSP_OK;
+}
+
+esp_gsp_err_t app_muse_ui_push_camera_frame(app_muse_ui_handle_t handle,
+                                            const void *rgb565_pixels,
+                                            size_t stride_bytes,
+                                            esp_gsp_canvas_release_cb_t on_release,
+                                            void *release_ctx)
+{
+    if (!handle || !rgb565_pixels) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    return esp_gsp_canvas_try_push(handle->ui, GSP_MUSE_BIND_CAM_PREVIEW,
+                                   rgb565_pixels, stride_bytes, on_release, release_ctx);
+}
+
+esp_gsp_err_t app_muse_ui_stop_camera_canvas(app_muse_ui_handle_t handle)
+{
+    if (!handle) {
+        return ESP_GSP_ERR_INVALID_ARG;
+    }
+    return esp_gsp_canvas_stop(handle->ui, GSP_MUSE_BIND_CAM_PREVIEW);
+}
+
 esp_gsp_err_t app_muse_ui_wake(app_muse_ui_handle_t handle)
 {
     if (!handle) {
@@ -459,6 +817,8 @@ esp_gsp_err_t app_muse_ui_read(app_muse_ui_handle_t handle,
         .state = handle->state,
         .turns = handle->turns,
         .volume = handle->volume,
+        .camera_open = handle->camera_open,
+        .photo_attached = handle->photo_attached,
         .last_error = handle->last_error,
     };
     return ESP_GSP_OK;

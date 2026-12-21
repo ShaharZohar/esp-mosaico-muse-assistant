@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -48,7 +49,10 @@ typedef struct {
     void *response_ctx;                 /* Borrowed context for on_response. */
     app_muse_phase_cb_t on_phase;       /* Optional phase transition callback. */
     void *phase_ctx;                    /* Borrowed context for on_phase. */
+    void (*on_image_cleared)(void *user_ctx); /* Called when single-turn mode auto-clears photo. */
+    void *image_cleared_ctx;            /* Borrowed context for on_image_cleared. */
     bool enable_voice;                  /* Enable ES8311 microphone + speaker. */
+    bool keep_photo;                    /* true=Keep photo across turns, false=Single turn. */
 } app_muse_client_config_t;
 
 /* Start the Meta Muse worker task and initialize conversation state. */
@@ -64,8 +68,21 @@ esp_err_t app_muse_client_ask_voice(app_muse_client_handle_t handle);
 /* Signal active voice recording to stop immediately and proceed to transcription. */
 void app_muse_client_stop_listening(app_muse_client_handle_t handle);
 
-/* Enqueue clearing the rolling conversation history. Non-blocking. */
+/* Enqueue clearing the rolling conversation history (and any attached photo). Non-blocking. */
 esp_err_t app_muse_client_clear(app_muse_client_handle_t handle);
+
+/* Attach a JPEG image to the active chat session (copied and base64-encoded into PSRAM). */
+esp_err_t app_muse_client_attach_image(app_muse_client_handle_t handle,
+                                       const uint8_t *jpeg_data, size_t jpeg_len);
+
+/* Remove any attached session image. */
+esp_err_t app_muse_client_clear_image(app_muse_client_handle_t handle);
+
+/* Return true if a photo is currently attached to the session. */
+bool app_muse_client_has_image(app_muse_client_handle_t handle);
+
+/* Configure whether attached photos persist across follow-up turns or clear after 1 turn. */
+void app_muse_client_set_keep_photo(app_muse_client_handle_t handle, bool keep_photo);
 
 /* Adjust/query ES8311 speaker volume (0..100). */
 esp_err_t app_muse_client_set_volume(app_muse_client_handle_t handle, int volume);
