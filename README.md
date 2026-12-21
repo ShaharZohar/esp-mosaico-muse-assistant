@@ -4,13 +4,17 @@ Turn your **ESP-Mosaico** (ESP32-S31, 480×480 AMOLED touchscreen, Wi-Fi 6, ES83
 
 ## Screenshots
 
-| Ready (Idle) | Listening (VAD + Stop) | Thinking |
+| Ready (Idle) | Photo Attached | Camera Viewfinder |
 | :---: | :---: | :---: |
-| ![Idle](docs/images/idle.png) | ![Listening](docs/images/listening.png) | ![Thinking](docs/images/thinking.png) |
+| ![Idle](docs/images/idle.png) | ![Photo Attached](docs/images/photo_attached.png) | ![Camera](docs/images/camera.png) |
 
-| Speaking | Settings |
+| Listening (VAD + Stop) | Thinking | Speaking |
+| :---: | :---: | :---: |
+| ![Listening](docs/images/listening.png) | ![Thinking](docs/images/thinking.png) | ![Speaking](docs/images/speaking.png) |
+
+| Settings (General) | Settings (Camera) |
 | :---: | :---: |
-| ![Speaking](docs/images/speaking.png) | ![Settings](docs/images/settings.png) |
+| ![Settings](docs/images/settings.png) | ![Camera Settings](docs/images/settings_camera.png) |
 
 ## Features
 
@@ -18,7 +22,10 @@ Turn your **ESP-Mosaico** (ESP32-S31, 480×480 AMOLED touchscreen, Wi-Fi 6, ES83
 - **Smart Voice Recording (VAD + Manual Stop):** Tap **Talk to Muse** to start speaking. Adaptive Voice Activity Detection (VAD) calibrates room noise and automatically stops ~1.8 seconds after you finish speaking (up to 12 s max), or tap the red **Stop** button to finish immediately.
 - **Natural Spoken Voice Output:** Streams replies through **Meta Muse Realtime Voice 1.0** (`wss://api.meta.ai/v1/voice/realtime`, 24 kHz 16-bit PCM) into a 1.5 MB PSRAM buffer and plays them smoothly with loudness normalization through the onboard ES8311 speaker.
 - **Multilingual (English & Hebrew):** Transcribes, reasons, and speaks back in the language you speak, including English and Hebrew.
-- **Minimalist Controls + Settings Overlay:** Only two buttons on the home screen — **Talk to Muse / Stop** and **Settings** (live speaker volume `Vol -` / `Vol +`, configurable **Screen Timeout** `30s / 1m / 2m / 5m / Off`, `Clear Chat`, and model info).
+- **Connected Camera & Multimodal Vision:** Plug an ESP-Mosaico Camera subboard (OV3640 / SC101IOT) into the **left expansion slot**, tap the **Camera** button for a live 280×280 PPA-rotated RGB565 viewfinder (with **Flash** and **Front/Rear Flip** controls), capture a 480×480 JPEG, review (**Retake** / **Use Photo**), and attach it to your Muse session. Ask Muse voice questions about the captured photo via `muse-spark-1.3` vision input; tap the **`Photo Attached  x`** badge anytime to detach it.
+- **Minimalist Controls + Tabbed Settings:** Three buttons on the home screen — **Camera**, **Talk to Muse / Stop**, and **Settings** with two tabs:
+  - **General:** Live speaker volume (`Vol -` / `Vol +`), configurable **Screen Timeout** (`30s / 1m / 2m / 5m / Off`), `Clear Chat`, and model info.
+  - **Camera:** Left-slot connection status, **Camera On/Off**, **Flash On/Off** (GPIO34), **View (Rear / Front mirror)**, **JPEG Quality** (`Low / Med / High`), and **Photo Session** (`Keep in Chat` vs `Single Turn` auto-clear).
 - **Live Battery Percentage:** Reads the onboard **BQ27220** fuel gauge and displays the live battery percentage right next to the status pill (showing `+` when charging, e.g. `86%+`).
 - **Screen Saver / Battery Saver:** Automatically powers off the CO5300 OLED (`DISPOFF + SLPIN`, preserving GRAM) and pauses UI rendering after the configured inactivity timeout (default **1 minute**, configurable in **Settings** and persisted in NVS), with Wi-Fi modem sleep enabled (`WIFI_PS_MIN_MODEM`). Press the top **AI button** to wake the screen instantly (`SLPOUT + DISPON`).
 - **Portable PC Simulator:** Runs the same C UI controller and GSP scene natively on macOS/Linux/Windows via `mosaico.py project sim`.
@@ -28,7 +35,8 @@ Turn your **ESP-Mosaico** (ESP32-S31, 480×480 AMOLED touchscreen, Wi-Fi 6, ES83
 ```text
 main/                         Composition root (Iris boot probe, Recovery, NVS, AI/BOOT wake, BQ27220 battery)
 components/
-├── app_config/               Reads Vibe Mode shared NVS (Wi-Fi + Muse config) & app-local key/timeout
+├── app_camera/               Left-slot OV3640/SC101IOT DVP camera, PPA crop/rotate, GPIO34 flash, JPEG capture
+├── app_config/               Reads Vibe Mode shared NVS (Wi-Fi + Muse config) & app-local key/timeout/camera settings
 ├── app_display/              BSP CO5300 AMOLED display, touch, and DISPOFF/SLPIN battery-saver wake
 ├── app_wifi/                 ESP32-S31 Wi-Fi STA manager (WIFI_STORAGE_RAM, bounded retries)
 ├── app_muse_audio/           ES8311 24 kHz stereo I2S mic (VAD WAV) + speaker (normalized PCM)
@@ -104,7 +112,8 @@ Never hardcode credentials or API keys in source files.
 2. Tap **Talk to Muse** and speak in English or Hebrew.
 3. Pause for ~1.8 seconds when finished (auto-stop), or tap the red **Stop** button immediately.
 4. Watch the Muse bot face transition through **Thinking** → **Speaking** as Muse replies aloud through the onboard speaker.
-5. Tap the **Settings** button (bottom-right) to adjust **Speaker Volume** (`Vol -` / `Vol +`), change the **Screen Timeout** (`30s / 1m / 2m / 5m / Off`), or **Clear Chat** history.
+5. Tap the **Camera** button (bottom-left) with the Camera subboard in the **left slot** to take a photo, tap **Use Photo** to attach it to the session, and ask Muse about what it sees. Tap **`Photo Attached  x`** to remove it.
+6. Tap the **Settings** button (bottom-right) to adjust **Speaker Volume**, **Screen Timeout**, **Camera** options (`On/Off`, `Flash`, `Rear/Front`, `Quality`, `Keep in Chat / Single Turn`), or **Clear Chat** history.
 
 ## License
 
