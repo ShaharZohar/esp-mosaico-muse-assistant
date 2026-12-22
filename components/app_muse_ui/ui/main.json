@@ -1339,6 +1339,8 @@
       "border_color": "#334155",
       "border_width": 1,
       "name": "tab_general_btn",
+      "bind": "tab_general_btn",
+      "bind_target": "color",
       "callback": "settings_tab_general"
     },
     {
@@ -1366,6 +1368,8 @@
       "border_color": "#334155",
       "border_width": 1,
       "name": "tab_camera_btn",
+      "bind": "tab_camera_btn",
+      "bind_target": "color",
       "callback": "settings_tab_camera"
     },
     {
@@ -1377,7 +1381,7 @@
       "h": 20,
       "text": "Camera",
       "font_size": 15,
-      "fg_color": "#CBD5E1",
+      "fg_color": "#FFFFFF",
       "font": "fonts/DejaVuSans-Bold.ttf",
       "text_align": "center"
     },
